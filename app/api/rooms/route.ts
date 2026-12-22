@@ -34,6 +34,7 @@ function sanitize(room: Room, viewerId?: string) {
   );
   return {
     ...publicRoom,
+    viewerIsHost: viewerId === room.hostId,
     players: room.players.map(({ accessToken: _accessToken, ...player }) => player),
     card: room.card
       ? {
@@ -45,7 +46,9 @@ function sanitize(room: Room, viewerId?: string) {
                 canSeeCard || room.phase === 'winner' || room.revealedClues.includes(index + 1) ? clue : '',
               )
             : [],
-          effect: canSeeCard || room.phase === 'winner' ? room.card.effect : undefined,
+          effect: canSeeCard || room.phase === 'winner'
+            ? { ...room.card.effect, target: 'chosen' as const }
+            : undefined,
         }
       : null,
     cardRevealed: room.cardRevealed,
@@ -61,7 +64,10 @@ function viewerIdForToken(room: Room, token: string) {
 }
 
 function isReader(room: Room, playerId: string, token: string) {
-  if (room.mode === 'shared') return playerId === room.hostId && token === room.hostToken;
+  if (room.mode === 'shared') {
+    const host = room.players.find((player) => player.id === room.hostId);
+    return token === room.hostToken || token === host?.accessToken;
+  }
   const reader = room.players[room.turnIndex];
   return playerId === reader?.id && token === reader.accessToken;
 }
@@ -94,16 +100,14 @@ function finishRound(room: Room, winnerId: string | null, effectTargetId?: strin
   const cluesShown = Math.min(20, room.revealedClues.length);
   const winnerMove = 20 - cluesShown;
 
-  if (winner && winner.id !== reader?.id) winner.position = Math.max(1, Math.min(145, winner.position + winnerMove));
-  if (reader) reader.position = Math.max(1, Math.min(145, reader.position + (winner ? cluesShown : 20)));
+  if (winner && winner.id !== reader?.id) winner.position = Math.max(0, Math.min(145, winner.position + winnerMove));
+  if (reader) reader.position = Math.max(0, Math.min(145, reader.position + (winner ? cluesShown : 20)));
 
   const effect = room.selectedClues.includes(room.card?.effect.tipNumber || 0) ? room.card?.effect : undefined;
-  const target = effect?.target === 'reader'
-    ? reader
-    : room.players.find((player) => player.id === effectTargetId);
+  const target = room.players.find((player) => player.id === effectTargetId);
   if (effect?.type === 'skip' && target) target.skipNext = true;
   if (effect?.type === 'move' && target) {
-    target.position = Math.max(1, Math.min(145, target.position + effect.amount * (effect.direction === 'back' ? -1 : 1)));
+    target.position = Math.max(0, Math.min(145, target.position + effect.amount * (effect.direction === 'back' ? -1 : 1)));
   }
 
   const reachedEnd = winner && winner.position >= 145 ? winner : room.players.find((player) => player.position >= 145);
@@ -168,7 +172,7 @@ export async function POST(request: NextRequest) {
             accessToken: crypto.randomUUID() + crypto.randomUUID(),
             name: String(body.name || 'Jogador').trim().slice(0, 24),
             color: colors[room.players.length % colors.length],
-            position: 1,
+            position: 0,
           };
           room.players.push(player);
         }
@@ -179,12 +183,14 @@ export async function POST(request: NextRequest) {
       if (action === 'leave-room' || action === 'remove-player') {
         const hostPlayer = room.players.find((player) => player.id === room.hostId);
         const token = String(body.token || '');
-        const isHost = playerId === room.hostId && (token === room.hostToken || token === hostPlayer?.accessToken);
+        const isHost = token === room.hostToken || (playerId === room.hostId && token === hostPlayer?.accessToken);
         if (action === 'remove-player' && !isHost) {
           return NextResponse.json({ error: 'Somente o anfitrião pode remover participantes' }, { status: 403 });
         }
 
-        const targetId = action === 'leave-room' ? playerId : String(body.targetPlayerId || '');
+        const targetId = action === 'leave-room'
+          ? token === room.hostToken ? room.hostId : playerId
+          : String(body.targetPlayerId || '');
         const targetIndex = room.players.findIndex((player) => player.id === targetId);
         if (!targetId || targetIndex < 0) {
           return NextResponse.json({ error: 'Participante não encontrado' }, { status: 404 });
@@ -229,12 +235,13 @@ export async function POST(request: NextRequest) {
         if (action === 'leave-room') return NextResponse.json({ left: true });
       } else if (action === 'start') {
         const hostPlayer = room.players.find((player) => player.id === room.hostId);
-        if (playerId !== room.hostId || (body.token !== room.hostToken && body.token !== hostPlayer?.accessToken)) {
+        if (body.token !== room.hostToken && body.token !== hostPlayer?.accessToken) {
           return NextResponse.json({ error: 'Somente o anfitrião pode iniciar' }, { status: 403 });
         }
         if (room.players.length < 2) return NextResponse.json({ error: 'São necessários ao menos 2 jogadores' }, { status: 400 });
         room.phase = 'playing';
         room.used = [];
+        room.players.forEach((player) => { player.position = 0; });
         drawCard(room, Array.isArray(body.usedCardIds) ? body.usedCardIds.filter((id: unknown): id is string => typeof id === 'string') : []);
       } else if (action === 'reveal') {
         if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
@@ -281,7 +288,7 @@ export async function POST(request: NextRequest) {
         }
         const targetId = body.effectTargetId ? String(body.effectTargetId) : undefined;
         const effect = room.card && room.selectedClues.includes(room.card.effect.tipNumber) ? room.card.effect : undefined;
-        if (effect?.target === 'chosen' && !room.players.some((player) => player.id === targetId)) {
+        if (effect && !room.players.some((player) => player.id === targetId)) {
           return NextResponse.json({ error: 'Escolha um jogador para aplicar o efeito da carta' }, { status: 400 });
         }
         const excludedIds = Array.isArray(body.usedCardIds)

@@ -1,7 +1,7 @@
 export type Category = 'Coisa' | 'Pessoa' | 'Lugar' | 'Ano' | 'Animal' | 'Profissão' | 'Comida';
 export type CardEffect =
-  | { type: 'skip'; target: 'reader'; tipNumber: number; label: string }
-  | { type: 'move'; target: 'reader' | 'chosen'; tipNumber: number; direction: 'forward' | 'back'; amount: number; label: string };
+  | { type: 'skip'; target: 'chosen'; tipNumber: number; label: string }
+  | { type: 'move'; target: 'chosen'; tipNumber: number; direction: 'forward' | 'back'; amount: number; label: string };
 export type Card = { id:string; category:Category; answer:string; clues:string[]; effect:CardEffect };
 
 const baseCards: Omit<Card, 'effect'>[] = [
@@ -6082,7 +6082,7 @@ const baseCards: Omit<Card, 'effect'>[] = [
 function effectFromClue(clue: string, tipNumber: number): CardEffect {
   const label = clue.replace(/^EFEITO:\s*/i, '').trim();
   if (/^Perca sua próxima vez$/i.test(label)) {
-    return { type: 'skip', target: 'reader', tipNumber, label };
+    return { type: 'skip', target: 'chosen', tipNumber, label };
   }
 
   const chosenMove = label.match(/^Escolha alguém para (avançar|voltar) (\d+) casas?$/i);
@@ -6101,7 +6101,7 @@ function effectFromClue(clue: string, tipNumber: number): CardEffect {
   if (readerMove) {
     return {
       type: 'move',
-      target: 'reader',
+      target: 'chosen',
       tipNumber,
       direction: readerMove[1].toLocaleLowerCase('pt-BR') === 'avance' ? 'forward' : 'back',
       amount: Number(readerMove[2]),

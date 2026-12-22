@@ -15,9 +15,15 @@ Em desenvolvimento, copie `.env.example` para `.env.local` e preencha as credenc
 
 ## Cartas e efeitos
 
-As cartas ficam em [`data/cards.ts`](./data/cards.ts). Cada carta usada na partida tem 20 dicas; as dicas especiais iniciadas por `EFEITO:` são interpretadas como regras do jogo. São aceitos `Avance N casas`, `Volte N casas`, `Escolha alguém para avançar N casas`, `Escolha alguém para voltar N casas` e `Perca sua próxima vez`. Avançar, voltar e perder a vez afetam o leitor; as dicas que dizem “Escolha alguém” pedem um alvo. O efeito só é aplicado se o leitor selecionar essa dica.
+As cartas ficam em [`data/cards.ts`](./data/cards.ts). Cada carta usada na partida tem 20 dicas; as dicas especiais iniciadas por `EFEITO:` são interpretadas como regras do jogo. São aceitos `Avance N casas`, `Volte N casas`, `Escolha alguém para avançar N casas`, `Escolha alguém para voltar N casas` e `Perca sua próxima vez`. Se o leitor selecionar a dica especial, ele escolhe qual participante recebe o efeito, inclusive a si próprio.
+
+Todos os peões começam na casa 0, antes da primeira casa do percurso; recuos de efeito não levam ninguém abaixo de 0.
 
 Ao adicionar cartas, mantenha 20 dicas e use uma dessas formulações para efeitos. Cartas com uma dica de efeito em outra formulação são rejeitadas para evitar que o texto e a regra do jogo divirjam.
+
+## Painel de TV
+
+No navegador da TV, abra o link compartilhado pelo anfitrião para o painel (`?room=CÓDIGO&view=tv`). O painel foi ajustado para telas widescreen 16:9 e validado em emulação de navegador nas resoluções 1280×720, 1366×768 e 1920×1080. Na LG webOS, use o zoom padrão (100%) e o modo de tela cheia do navegador, se disponível. A emulação não substitui um teste físico no modelo e na versão de webOS específicos.
 
 ## Desenvolvimento
 

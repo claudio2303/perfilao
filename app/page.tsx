@@ -8,6 +8,7 @@ type Room = {
   mode: 'tv' | 'phones' | 'shared';
   format: 'ball' | 'tree' | 'pool';
   hostId: string;
+  viewerIsHost?: boolean;
   phase: 'lobby' | 'playing' | 'winner';
   players: Player[];
   turnIndex: number;
@@ -15,7 +16,7 @@ type Room = {
   cardRevealed: boolean;
   selectedClues: number[];
   revealedClues: number[];
-  card: { id: string; category: string; answer?: string; clues: string[]; effect?: { type: 'skip' | 'move'; target: 'reader' | 'chosen'; tipNumber: number; label: string; direction?: 'forward' | 'back'; amount?: number } } | null;
+  card: { id: string; category: string; answer?: string; clues: string[]; effect?: { type: 'skip' | 'move'; target: 'chosen'; tipNumber: number; label: string; direction?: 'forward' | 'back'; amount?: number } } | null;
   winnerId?: string;
 };
 
@@ -89,9 +90,28 @@ function trackPosition(number: number, format: Room['format']) {
   };
 }
 
+function trackStartPosition(format: Room['format']) {
+  if (format === 'tree') return { left: '50%', top: '3.5%' };
+  const angle = -Math.PI / 2 - (2 * Math.PI) / loopSizes[0];
+  const radius = 43;
+  const cosine = Math.cos(angle);
+  const sine = Math.sin(angle);
+  const x = format === 'pool'
+    ? Math.sign(cosine) * Math.sqrt(Math.abs(cosine)) * radius
+    : cosine * radius;
+  const y = format === 'pool'
+    ? Math.sign(sine) * Math.sqrt(Math.abs(sine)) * radius
+    : sine * radius;
+  return { left: `${50 + x}%`, top: `${50 + y}%` };
+}
+
 function trackPath(format: Room['format']) {
-  return Array.from({ length: 145 }, (_, index) => {
-    const position = trackPosition(index + 1, format);
+  const start = trackStartPosition(format);
+  const points = [
+    start,
+    ...Array.from({ length: 145 }, (_, index) => trackPosition(index + 1, format)),
+  ];
+  return points.map((position, index) => {
     const left = Number.parseFloat(position.left) * 10;
     const top = Number.parseFloat(position.top) * 10;
     return `${index === 0 ? 'M' : 'L'} ${left.toFixed(2)} ${top.toFixed(2)}`;
@@ -99,18 +119,25 @@ function trackPath(format: Room['format']) {
 }
 
 function Board({ room }: { room: Room }) {
+  const renderPawns = (position: number) => room.players
+    .filter((player) => player.position === position)
+    .map((player, pawnIndex, playersOnSpace) => {
+      const playerIndex = room.players.findIndex((entry) => entry.id === player.id);
+      return <i className="pawn" key={player.id} style={{ '--pawn': player.color, '--pawn-offset': `${(pawnIndex - (playersOnSpace.length - 1) / 2) * 12}px` } as React.CSSProperties} title={player.name}>
+        <span>{pawnEmojis[playerIndex % pawnEmojis.length]}</span>
+      </i>;
+    });
+
   return <div className={`board board-${room.format || 'ball'}`}>
     <svg className="track-line" viewBox="0 0 1000 1000" aria-hidden="true"><path d={trackPath(room.format)} /></svg>
+    <div className="track-start-space" aria-label="Casa 0, início" style={trackStartPosition(room.format)}>
+      <b className="start-label">INÍCIO · 0</b>
+      {renderPawns(0)}
+    </div>
     {Array.from({ length: 145 }, (_, index) => index + 1).map((number) =>
       <div className={`track-space ${number === 145 ? 'finish' : ''}`} key={number} aria-label={`Casa ${number}`} style={trackPosition(number, room.format)}>
-        {number === 1 && <b className="start-label">INÍCIO</b>}
         {number === 145 && <b className="finish-label">CHEGADA</b>}
-        {room.players.filter((player) => player.position === number).map((player, pawnIndex, playersOnSpace) => {
-          const playerIndex = room.players.findIndex((entry) => entry.id === player.id);
-          return <i className="pawn" key={player.id} style={{ '--pawn': player.color, '--pawn-offset': `${(pawnIndex - (playersOnSpace.length - 1) / 2) * 12}px` } as React.CSSProperties} title={player.name}>
-            <span>{pawnEmojis[playerIndex % pawnEmojis.length]}</span>
-          </i>;
-        })}
+        {renderPawns(number)}
       </div>,
     )}
   </div>;
@@ -396,14 +423,14 @@ export default function Page() {
       code: room?.code,
       playerId: me,
       winnerId: winnerId || null,
-      effectTargetId: room?.card?.effect?.target === 'chosen' && room.selectedClues.includes(room.card.effect.tipNumber) ? effectTargetId : undefined,
+      effectTargetId: room?.card?.effect && room.selectedClues.includes(room.card.effect.tipNumber) ? effectTargetId : undefined,
       usedCardIds: room ? [...getUsedCardIds(room.code), room.card?.id || ''] : [],
     });
     setWinnerId('');
     setEffectTargetId('');
   }
 
-  const isHost = room?.hostId === me;
+  const isHost = room ? (room.viewerIsHost ?? room.hostId === me) : false;
   const reader = room?.players.find((player) => player.id === room.readerId);
   const isReader = Boolean(room && (room.mode === 'shared' ? isHost : room.readerId === me));
 
@@ -534,7 +561,7 @@ export default function Page() {
               <b>{tipNumber}.</b><span>{clue}</span>{special && <small>{selected ? 'EFEITO ATIVO' : 'EFEITO OPCIONAL'}</small>}
             </button>;
           })}</div>
-          {effect && <div className={`effectbox ${effectTriggered ? 'triggered' : ''}`}><small>DICA {effect.tipNumber}</small><b>{effectTriggered ? `Efeito ativo: ${effect.label}` : `Efeito opcional: ${effect.label}`}</b>{effect.target === 'reader' && <small>Aplicado ao leitor</small>}</div>}
+          {effect && <div className={`effectbox ${effectTriggered ? 'triggered' : ''}`}><small>DICA {effect.tipNumber}</small><b>{effectTriggered ? `Efeito ativo: ${effect.label}` : `Efeito opcional: ${effect.label}`}</b></div>}
           <div className="hostresolve">
             <div className="winner-picker"><b>Quem acertou?</b><div className="winner-options">
               <button className={!winnerId ? 'winner-option active' : 'winner-option'} onClick={() => setWinnerId('')}>Ninguém acertou</button>
@@ -543,8 +570,10 @@ export default function Page() {
             <p className="reader-move">{winnerId
               ? `Com ${cluesShown} ${cluesShown === 1 ? 'dica exibida' : 'dicas exibidas'}: ${winnerMove} ${winnerMove === 1 ? 'casa' : 'casas'} para quem acertou e ${cluesShown} ${cluesShown === 1 ? 'casa' : 'casas'} para o leitor.`
               : 'Sem acerto: leitor avança 20 casas.'}</p>
-            {effectTriggered && effect?.target === 'chosen' && <label className="stepsrow effect-target"><span>Quem recebe o efeito?</span><select value={effectTargetId} onChange={(event) => setEffectTargetId(event.target.value)}><option value="">Escolha um jogador</option>{room.players.map((player) => <option key={player.id} value={player.id}>{player.name}</option>)}</select></label>}
-            <button className="primary finish-round" onClick={resolveRound} disabled={Boolean(effectTriggered && effect?.target === 'chosen' && !effectTargetId)}>Confirmar resultado</button>
+            {effectTriggered && <div className="effect-target-picker"><b>Em quem aplicar o efeito?</b><div className="winner-options">
+              {room.players.map((player) => <button className={effectTargetId === player.id ? 'winner-option active' : 'winner-option'} key={player.id} onClick={() => setEffectTargetId(player.id)}><i style={{ background: player.color }}/>{player.name}</button>)}
+            </div></div>}
+            <button className="primary finish-round" onClick={resolveRound} disabled={Boolean(effectTriggered && !effectTargetId)}>Confirmar resultado</button>
           </div>
         </>}
       </> : room.cardRevealed ? <div className="public-card">
