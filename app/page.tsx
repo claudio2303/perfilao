@@ -15,7 +15,7 @@ type Room = {
   cardRevealed: boolean;
   selectedClues: number[];
   revealedClues: number[];
-  card: { id: string; category: string; answer?: string; clues: string[]; effect?: { type: 'skip' | 'move'; tipNumber: number; label: string; direction?: 'forward' | 'back'; amount?: number } } | null;
+  card: { id: string; category: string; answer?: string; clues: string[]; effect?: { type: 'skip' | 'move'; target: 'reader' | 'chosen'; tipNumber: number; label: string; direction?: 'forward' | 'back'; amount?: number } } | null;
   winnerId?: string;
 };
 
@@ -396,7 +396,7 @@ export default function Page() {
       code: room?.code,
       playerId: me,
       winnerId: winnerId || null,
-      effectTargetId: room?.card?.effect && room.selectedClues.includes(room.card.effect.tipNumber) ? effectTargetId : undefined,
+      effectTargetId: room?.card?.effect?.target === 'chosen' && room.selectedClues.includes(room.card.effect.tipNumber) ? effectTargetId : undefined,
       usedCardIds: room ? [...getUsedCardIds(room.code), room.card?.id || ''] : [],
     });
     setWinnerId('');
@@ -534,7 +534,7 @@ export default function Page() {
               <b>{tipNumber}.</b><span>{clue}</span>{special && <small>{selected ? 'EFEITO ATIVO' : 'EFEITO OPCIONAL'}</small>}
             </button>;
           })}</div>
-          {effect && <div className={`effectbox ${effectTriggered ? 'triggered' : ''}`}><small>DICA {effect.tipNumber}</small><b>{effectTriggered ? `Efeito ativo: ${effect.label}` : `Efeito opcional: ${effect.label}`}</b></div>}
+          {effect && <div className={`effectbox ${effectTriggered ? 'triggered' : ''}`}><small>DICA {effect.tipNumber}</small><b>{effectTriggered ? `Efeito ativo: ${effect.label}` : `Efeito opcional: ${effect.label}`}</b>{effect.target === 'reader' && <small>Aplicado ao leitor</small>}</div>}
           <div className="hostresolve">
             <div className="winner-picker"><b>Quem acertou?</b><div className="winner-options">
               <button className={!winnerId ? 'winner-option active' : 'winner-option'} onClick={() => setWinnerId('')}>Ninguém acertou</button>
@@ -543,8 +543,8 @@ export default function Page() {
             <p className="reader-move">{winnerId
               ? `Com ${cluesShown} ${cluesShown === 1 ? 'dica exibida' : 'dicas exibidas'}: ${winnerMove} ${winnerMove === 1 ? 'casa' : 'casas'} para quem acertou e ${cluesShown} ${cluesShown === 1 ? 'casa' : 'casas'} para o leitor.`
               : 'Sem acerto: leitor avança 20 casas.'}</p>
-            {effectTriggered && <label className="stepsrow effect-target"><span>Quem recebe o efeito?</span><select value={effectTargetId} onChange={(event) => setEffectTargetId(event.target.value)}><option value="">Escolha um jogador</option>{room.players.map((player) => <option key={player.id} value={player.id}>{player.name}</option>)}</select></label>}
-            <button className="primary finish-round" onClick={resolveRound} disabled={Boolean(effectTriggered && !effectTargetId)}>Confirmar resultado</button>
+            {effectTriggered && effect?.target === 'chosen' && <label className="stepsrow effect-target"><span>Quem recebe o efeito?</span><select value={effectTargetId} onChange={(event) => setEffectTargetId(event.target.value)}><option value="">Escolha um jogador</option>{room.players.map((player) => <option key={player.id} value={player.id}>{player.name}</option>)}</select></label>}
+            <button className="primary finish-round" onClick={resolveRound} disabled={Boolean(effectTriggered && effect?.target === 'chosen' && !effectTargetId)}>Confirmar resultado</button>
           </div>
         </>}
       </> : room.cardRevealed ? <div className="public-card">

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { cards, Card } from '../../../data/cards';
+import { cards, Card, shuffleCardClues } from '../../../data/cards';
 import { createRoom as persistNewRoom, deleteRoom, getRoom, saveRoom, withRoomLock } from '../../../lib/room-storage';
 
 export const runtime = 'nodejs';
@@ -42,9 +42,7 @@ function sanitize(room: Room, viewerId?: string) {
           answer: canSeeCard || room.phase === 'winner' ? room.card.answer : undefined,
           clues: canSeeCard || room.phase === 'winner' || room.cardRevealed
             ? room.card.clues.map((clue, index) =>
-                canSeeCard || room.phase === 'winner' || room.revealedClues.includes(index + 1)
-                  ? index + 1 === room.card?.effect.tipNumber ? room.card.effect.label : clue
-                  : '',
+                canSeeCard || room.phase === 'winner' || room.revealedClues.includes(index + 1) ? clue : '',
               )
             : [],
           effect: canSeeCard || room.phase === 'winner' ? room.card.effect : undefined,
@@ -72,7 +70,7 @@ function drawCard(room: Room, excludedIds: string[] = []) {
   const excluded = new Set([...room.used, ...excludedIds]);
   const available = cards.filter((card) => !excluded.has(card.id));
   const pool = available.length ? available : cards;
-  room.card = pool[Math.floor(Math.random() * pool.length)];
+  room.card = shuffleCardClues(pool[Math.floor(Math.random() * pool.length)]);
   if (!room.used.includes(room.card.id)) room.used.push(room.card.id);
   room.cardRevealed = false;
   room.selectedClues = [];
@@ -100,7 +98,9 @@ function finishRound(room: Room, winnerId: string | null, effectTargetId?: strin
   if (reader) reader.position = Math.max(1, Math.min(145, reader.position + (winner ? cluesShown : 20)));
 
   const effect = room.selectedClues.includes(room.card?.effect.tipNumber || 0) ? room.card?.effect : undefined;
-  const target = room.players.find((player) => player.id === effectTargetId);
+  const target = effect?.target === 'reader'
+    ? reader
+    : room.players.find((player) => player.id === effectTargetId);
   if (effect?.type === 'skip' && target) target.skipNext = true;
   if (effect?.type === 'move' && target) {
     target.position = Math.max(1, Math.min(145, target.position + effect.amount * (effect.direction === 'back' ? -1 : 1)));
@@ -280,8 +280,8 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ error: 'O leitor não pode ser escolhido como quem acertou' }, { status: 400 });
         }
         const targetId = body.effectTargetId ? String(body.effectTargetId) : undefined;
-        const effectTriggered = Boolean(room.card && room.selectedClues.includes(room.card.effect.tipNumber));
-        if (effectTriggered && !room.players.some((player) => player.id === targetId)) {
+        const effect = room.card && room.selectedClues.includes(room.card.effect.tipNumber) ? room.card.effect : undefined;
+        if (effect?.target === 'chosen' && !room.players.some((player) => player.id === targetId)) {
           return NextResponse.json({ error: 'Escolha um jogador para aplicar o efeito da carta' }, { status: 400 });
         }
         const excludedIds = Array.isArray(body.usedCardIds)

@@ -13,6 +13,12 @@ As salas são armazenadas no Supabase e os navegadores recebem avisos de atualiz
 
 Em desenvolvimento, copie `.env.example` para `.env.local` e preencha as credenciais. Sem configuração, o servidor local usa memória (as salas desaparecem ao reiniciar) e o navegador usa uma consulta de contingência a cada 15 segundos enquanto não há conexão Realtime. Em produção, a API retorna erro explícito quando Supabase não está configurado.
 
+## Cartas e efeitos
+
+As cartas ficam em [`data/cards.ts`](./data/cards.ts). Cada carta usada na partida tem 20 dicas; as dicas especiais iniciadas por `EFEITO:` são interpretadas como regras do jogo. São aceitos `Avance N casas`, `Volte N casas`, `Escolha alguém para avançar N casas`, `Escolha alguém para voltar N casas` e `Perca sua próxima vez`. Avançar, voltar e perder a vez afetam o leitor; as dicas que dizem “Escolha alguém” pedem um alvo. O efeito só é aplicado se o leitor selecionar essa dica.
+
+Ao adicionar cartas, mantenha 20 dicas e use uma dessas formulações para efeitos. Cartas com uma dica de efeito em outra formulação são rejeitadas para evitar que o texto e a regra do jogo divirjam.
+
 ## Desenvolvimento
 
 ```bash
