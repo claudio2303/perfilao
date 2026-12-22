@@ -177,24 +177,71 @@ export default function Page() {
 
   useEffect(() => {
     if (!room || !me) return;
-    const interval = setInterval(async () => {
-      const response = await fetch(`/api/rooms?code=${room.code}&token=${encodeURIComponent(accessToken)}`);
-      const result = await response.json();
-      if (!result.room && tvView) {
-        setRoom(null);
-        setError(result.error || 'Não foi possível encontrar a sala.');
-      } else if (result.room && !tvView && !result.room.players.some((player: Player) => player.id === me)) {
-        localStorage.removeItem(`perfil-token-${room.code}`);
-        if (localStorage.getItem('perfil-room') === room.code) localStorage.removeItem('perfil-room');
-        setRoom(null);
-        setAccessToken('');
-        setError('Você foi removido desta sala pelo anfitrião.');
-        setScreen('home');
-      } else if (result.room) {
-        setRoom(result.room);
+    let active = true;
+    let refreshing = false;
+    let realtimeConnected = false;
+
+    const refreshRoom = async () => {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        const response = await fetch(`/api/rooms?code=${room.code}&token=${encodeURIComponent(accessToken)}`, {
+          cache: 'no-store',
+        });
+        const result = await response.json();
+        if (!active) return;
+        if (!result.room && tvView) {
+          setRoom(null);
+          setError(result.error || 'Não foi possível encontrar a sala.');
+        } else if (result.room && !tvView && !result.room.players.some((player: Player) => player.id === me)) {
+          localStorage.removeItem(`perfil-token-${room.code}`);
+          if (localStorage.getItem('perfil-room') === room.code) localStorage.removeItem('perfil-room');
+          setRoom(null);
+          setAccessToken('');
+          setError('Você foi removido desta sala pelo anfitrião.');
+          setScreen('home');
+        } else if (result.room) {
+          setRoom(result.room);
+        }
+      } catch (refreshError) {
+        if (active) setError(refreshError instanceof Error ? refreshError.message : 'Não foi possível atualizar a sala.');
+      } finally {
+        refreshing = false;
       }
-    }, 1200);
-    return () => clearInterval(interval);
+    };
+
+    let removeRealtimeChannel: (() => void) | undefined;
+    void import('../lib/supabase-browser').then(({ getSupabaseBrowserClient }) => {
+      if (!active) return;
+      const supabase = getSupabaseBrowserClient();
+      if (!supabase) return;
+      const channel = supabase.channel(`perfilao:room:${room.code}`, {
+        config: { broadcast: { self: false } },
+      }).on('broadcast', { event: 'room-updated' }, () => {
+        void refreshRoom();
+      }).subscribe((status) => {
+        realtimeConnected = status === 'SUBSCRIBED';
+        if (realtimeConnected) void refreshRoom();
+      });
+      removeRealtimeChannel = () => { void supabase.removeChannel(channel); };
+    }).catch((subscriptionError: unknown) => {
+      if (active) setError(subscriptionError instanceof Error ? subscriptionError.message : 'Não foi possível conectar à atualização em tempo real.');
+    });
+
+    const fallback = setInterval(() => {
+      if (!realtimeConnected && document.visibilityState === 'visible') void refreshRoom();
+    }, 15000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void refreshRoom();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      active = false;
+      clearInterval(fallback);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      removeRealtimeChannel?.();
+    };
   }, [room?.code, accessToken, me, tvView]);
 
   useEffect(() => {

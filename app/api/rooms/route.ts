@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { cards, Card } from '../../../data/cards';
+import { createRoom as persistNewRoom, deleteRoom, getRoom, saveRoom, withRoomLock } from '../../../lib/room-storage';
 
 export const runtime = 'nodejs';
 
@@ -21,9 +22,6 @@ type Room = {
   winnerId?: string;
 };
 
-const globalRooms = globalThis as typeof globalThis & { __perfilRooms?: Map<string, Room> };
-if (!globalRooms.__perfilRooms) globalRooms.__perfilRooms = new Map();
-const rooms = globalRooms.__perfilRooms;
 const colors = ['#ff6b57', '#ffc857', '#38b6ff', '#7bd88f', '#9b79ff', '#ff78a8', '#20c7b8'];
 
 function sanitize(room: Room, viewerId?: string) {
@@ -118,181 +116,212 @@ function finishRound(room: Room, winnerId: string | null, effectTargetId?: strin
 }
 
 export async function POST(request: NextRequest) {
-  const body = await request.json();
-  const action = body.action as string;
+  try {
+    const body = await request.json();
+    const action = body.action as string;
 
-  if (action === 'create') {
-    let code = Math.random().toString(36).slice(2, 8).toUpperCase();
-    while (rooms.has(code)) code = Math.random().toString(36).slice(2, 8).toUpperCase();
-    const hostId = String(body.hostId || crypto.randomUUID());
-    const hostToken = crypto.randomUUID() + crypto.randomUUID();
-    const room: Room = {
-      code,
-      mode: body.mode === 'shared' || body.mode === 'tv' ? body.mode : 'phones',
-      format: body.format === 'tree' || body.format === 'pool' ? body.format : 'ball',
-      hostId,
-      hostToken,
-      phase: 'lobby',
-      players: [],
-      turnIndex: 0,
-      card: null,
-      cardRevealed: false,
-      selectedClues: [],
-      revealedClues: [],
-      used: [],
-    };
-    rooms.set(code, room);
-    return NextResponse.json({ room: sanitize(room, hostId), hostToken });
+    if (action === 'create') {
+      const hostId = String(body.hostId || crypto.randomUUID());
+      const hostToken = crypto.randomUUID() + crypto.randomUUID();
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+        const room: Room = {
+          code,
+          mode: body.mode === 'shared' || body.mode === 'tv' ? body.mode : 'phones',
+          format: body.format === 'tree' || body.format === 'pool' ? body.format : 'ball',
+          hostId,
+          hostToken,
+          phase: 'lobby',
+          players: [],
+          turnIndex: 0,
+          card: null,
+          cardRevealed: false,
+          selectedClues: [],
+          revealedClues: [],
+          used: [],
+        };
+        if (await persistNewRoom(room)) {
+          return NextResponse.json({ room: sanitize(room, hostId), hostToken });
+        }
+      }
+      return NextResponse.json({ error: 'Não foi possível gerar um código de sala. Tente novamente.' }, { status: 503 });
+    }
+
+    const code = String(body.code || '').toUpperCase();
+    if (!code) return NextResponse.json({ error: 'Código da sala obrigatório' }, { status: 400 });
+    const playerId = String(body.playerId || '');
+
+    return await withRoomLock(code, async () => {
+      const room = await getRoom<Room>(code);
+      if (!room) return NextResponse.json({ error: 'Sala não encontrada' }, { status: 404 });
+
+      if (action === 'join') {
+        if (room.phase !== 'lobby') return NextResponse.json({ error: 'A partida já começou' }, { status: 400 });
+        let player = room.players.find((entry) => entry.id === playerId);
+        if (player && body.token !== player.accessToken && body.token !== room.hostToken) {
+          return NextResponse.json({ error: 'Este jogador já entrou. Reconecte usando o link salvo neste aparelho.' }, { status: 403 });
+        }
+        if (!player) {
+          if (room.players.length >= 7) return NextResponse.json({ error: 'A sala está cheia' }, { status: 400 });
+          player = {
+            id: playerId || crypto.randomUUID(),
+            accessToken: crypto.randomUUID() + crypto.randomUUID(),
+            name: String(body.name || 'Jogador').trim().slice(0, 24),
+            color: colors[room.players.length % colors.length],
+            position: 1,
+          };
+          room.players.push(player);
+        }
+        await saveRoom(room);
+        return NextResponse.json({ room: sanitize(room, player.id), accessToken: player.accessToken });
+      }
+
+      if (action === 'leave-room' || action === 'remove-player') {
+        const hostPlayer = room.players.find((player) => player.id === room.hostId);
+        const token = String(body.token || '');
+        const isHost = playerId === room.hostId && (token === room.hostToken || token === hostPlayer?.accessToken);
+        if (action === 'remove-player' && !isHost) {
+          return NextResponse.json({ error: 'Somente o anfitrião pode remover participantes' }, { status: 403 });
+        }
+
+        const targetId = action === 'leave-room' ? playerId : String(body.targetPlayerId || '');
+        const targetIndex = room.players.findIndex((player) => player.id === targetId);
+        if (!targetId || targetIndex < 0) {
+          return NextResponse.json({ error: 'Participante não encontrado' }, { status: 404 });
+        }
+        if (action === 'leave-room' && token !== room.hostToken && token !== room.players[targetIndex].accessToken) {
+          return NextResponse.json({ error: 'Não foi possível validar sua participação nesta sala' }, { status: 403 });
+        }
+        if (action === 'remove-player' && targetId === room.hostId) {
+          return NextResponse.json({ error: 'O anfitrião não pode remover a si mesmo' }, { status: 400 });
+        }
+
+        const wasHost = targetId === room.hostId;
+        const wasReader = room.phase === 'playing' && targetIndex === room.turnIndex;
+        room.players.splice(targetIndex, 1);
+        if (wasHost && room.players.length > 0) {
+          const successor = room.players[0];
+          room.hostId = successor.id;
+          room.hostToken = successor.accessToken;
+        }
+
+        if (room.players.length === 0) {
+          await deleteRoom(code);
+          return NextResponse.json({ left: true });
+        }
+
+        if (room.phase === 'playing' && room.players.length < 2) {
+          room.phase = 'lobby';
+          room.turnIndex = 0;
+          room.card = null;
+          room.cardRevealed = false;
+          room.selectedClues = [];
+          room.revealedClues = [];
+          room.winnerId = undefined;
+        } else if (room.phase === 'playing' && wasReader) {
+          room.turnIndex = (targetIndex - 1 + room.players.length) % room.players.length;
+          advance(room);
+        } else if (targetIndex < room.turnIndex) {
+          room.turnIndex -= 1;
+        }
+
+        await saveRoom(room);
+        if (action === 'leave-room') return NextResponse.json({ left: true });
+      } else if (action === 'start') {
+        const hostPlayer = room.players.find((player) => player.id === room.hostId);
+        if (playerId !== room.hostId || (body.token !== room.hostToken && body.token !== hostPlayer?.accessToken)) {
+          return NextResponse.json({ error: 'Somente o anfitrião pode iniciar' }, { status: 403 });
+        }
+        if (room.players.length < 2) return NextResponse.json({ error: 'São necessários ao menos 2 jogadores' }, { status: 400 });
+        room.phase = 'playing';
+        room.used = [];
+        drawCard(room, Array.isArray(body.usedCardIds) ? body.usedCardIds.filter((id: unknown): id is string => typeof id === 'string') : []);
+      } else if (action === 'reveal') {
+        if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
+          return NextResponse.json({ error: 'Somente o leitor da rodada pode revelar a carta' }, { status: 403 });
+        }
+        room.cardRevealed = true;
+      } else if (action === 'choose-clue') {
+        if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
+          return NextResponse.json({ error: 'Somente o leitor pode marcar dicas' }, { status: 403 });
+        }
+        if (!room.cardRevealed) {
+          return NextResponse.json({ error: 'Revele a carta antes de marcar uma dica' }, { status: 400 });
+        }
+        const tipNumber = Number(body.tipNumber);
+        if (!Number.isInteger(tipNumber) || tipNumber < 1 || tipNumber > 20) {
+          return NextResponse.json({ error: 'Número de dica inválido' }, { status: 400 });
+        }
+        room.selectedClues = room.selectedClues.includes(tipNumber)
+          ? room.selectedClues.filter((selected) => selected !== tipNumber)
+          : [...room.selectedClues, tipNumber];
+        if (!room.revealedClues.includes(tipNumber)) room.revealedClues.push(tipNumber);
+      } else if (action === 'replace-card') {
+        if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
+          return NextResponse.json({ error: 'Somente o leitor pode trocar a carta' }, { status: 403 });
+        }
+        if (!room.cardRevealed) {
+          return NextResponse.json({ error: 'Revele a carta antes de trocá-la' }, { status: 400 });
+        }
+        if (room.card && !room.used.includes(room.card.id)) room.used.push(room.card.id);
+        const excludedIds = Array.isArray(body.usedCardIds)
+          ? body.usedCardIds.filter((id: unknown): id is string => typeof id === 'string')
+          : [];
+        drawCard(room, excludedIds);
+      } else if (action === 'resolve') {
+        if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
+          return NextResponse.json({ error: 'Somente o leitor da rodada pode encerrar a carta' }, { status: 403 });
+        }
+        if (!room.cardRevealed) {
+          return NextResponse.json({ error: 'Revele a carta antes de registrar o resultado' }, { status: 400 });
+        }
+        const winnerId = body.winnerId ? String(body.winnerId) : null;
+        if (winnerId && (winnerId === room.players[room.turnIndex]?.id || !room.players.some((player) => player.id === winnerId))) {
+          return NextResponse.json({ error: 'O leitor não pode ser escolhido como quem acertou' }, { status: 400 });
+        }
+        const targetId = body.effectTargetId ? String(body.effectTargetId) : undefined;
+        const effectTriggered = Boolean(room.card && room.selectedClues.includes(room.card.effect.tipNumber));
+        if (effectTriggered && !room.players.some((player) => player.id === targetId)) {
+          return NextResponse.json({ error: 'Escolha um jogador para aplicar o efeito da carta' }, { status: 400 });
+        }
+        const excludedIds = Array.isArray(body.usedCardIds)
+          ? body.usedCardIds.filter((id: unknown): id is string => typeof id === 'string')
+          : [];
+        finishRound(room, winnerId, targetId, excludedIds);
+      }
+
+      await saveRoom(room);
+      return NextResponse.json({ room: sanitize(room, viewerIdForToken(room, String(body.token || ''))) });
+    });
+  } catch (error) {
+    console.error('Room API POST failed:', error);
+    const message = error instanceof Error ? error.message : '';
+    const status = message.includes('not configured') ? 503 : message.includes('busy') ? 409 : 502;
+    return NextResponse.json({
+      error: status === 503
+        ? 'Armazenamento de salas não configurado. Configure o Redis da Vercel e tente novamente.'
+        : status === 409
+          ? 'A sala está ocupada. Tente novamente.'
+          : 'Não foi possível acessar o armazenamento da sala.',
+    }, { status });
   }
-
-  const code = String(body.code || '').toUpperCase();
-  const room = rooms.get(code);
-  if (!room) return NextResponse.json({ error: 'Sala não encontrada' }, { status: 404 });
-  const playerId = String(body.playerId || '');
-
-  if (action === 'join') {
-    if (room.phase !== 'lobby') return NextResponse.json({ error: 'A partida já começou' }, { status: 400 });
-    let player = room.players.find((entry) => entry.id === playerId);
-    if (player && body.token !== player.accessToken && body.token !== room.hostToken) {
-      return NextResponse.json({ error: 'Este jogador já entrou. Reconecte usando o link salvo neste aparelho.' }, { status: 403 });
-    }
-    if (!player) {
-      if (room.players.length >= 7) return NextResponse.json({ error: 'A sala está cheia' }, { status: 400 });
-      player = {
-        id: playerId || crypto.randomUUID(),
-        accessToken: crypto.randomUUID() + crypto.randomUUID(),
-        name: String(body.name || 'Jogador').trim().slice(0, 24),
-        color: colors[room.players.length % colors.length],
-        position: 1,
-      };
-      room.players.push(player);
-    }
-    return NextResponse.json({ room: sanitize(room, player.id), accessToken: player.accessToken });
-  }
-
-  if (action === 'leave-room' || action === 'remove-player') {
-    const hostPlayer = room.players.find((player) => player.id === room.hostId);
-    const token = String(body.token || '');
-    const isHost = playerId === room.hostId && (token === room.hostToken || token === hostPlayer?.accessToken);
-    if (action === 'remove-player' && !isHost) {
-      return NextResponse.json({ error: 'Somente o anfitrião pode remover participantes' }, { status: 403 });
-    }
-
-    const targetId = action === 'leave-room' ? playerId : String(body.targetPlayerId || '');
-    const targetIndex = room.players.findIndex((player) => player.id === targetId);
-    if (!targetId || targetIndex < 0) {
-      return NextResponse.json({ error: 'Participante não encontrado' }, { status: 404 });
-    }
-    if (action === 'leave-room' && token !== room.hostToken && token !== room.players[targetIndex].accessToken) {
-      return NextResponse.json({ error: 'Não foi possível validar sua participação nesta sala' }, { status: 403 });
-    }
-    if (action === 'remove-player' && targetId === room.hostId) {
-      return NextResponse.json({ error: 'O anfitrião não pode remover a si mesmo' }, { status: 400 });
-    }
-
-    const wasHost = targetId === room.hostId;
-    const wasReader = room.phase === 'playing' && targetIndex === room.turnIndex;
-    room.players.splice(targetIndex, 1);
-    if (wasHost && room.players.length > 0) {
-      const successor = room.players[0];
-      room.hostId = successor.id;
-      room.hostToken = successor.accessToken;
-    }
-
-    if (room.players.length === 0) {
-      rooms.delete(code);
-      return NextResponse.json({ left: true });
-    }
-
-    if (room.phase === 'playing' && room.players.length < 2) {
-      room.phase = 'lobby';
-      room.turnIndex = 0;
-      room.card = null;
-      room.cardRevealed = false;
-      room.selectedClues = [];
-      room.revealedClues = [];
-      room.winnerId = undefined;
-    } else if (room.phase === 'playing' && wasReader) {
-      room.turnIndex = (targetIndex - 1 + room.players.length) % room.players.length;
-      advance(room);
-    } else if (targetIndex < room.turnIndex) {
-      room.turnIndex -= 1;
-    }
-
-    if (action === 'leave-room') {
-      return NextResponse.json({ left: true });
-    }
-  } else if (action === 'start') {
-    const hostPlayer = room.players.find((player) => player.id === room.hostId);
-    if (playerId !== room.hostId || (body.token !== room.hostToken && body.token !== hostPlayer?.accessToken)) {
-      return NextResponse.json({ error: 'Somente o anfitrião pode iniciar' }, { status: 403 });
-    }
-    if (room.players.length < 2) return NextResponse.json({ error: 'São necessários ao menos 2 jogadores' }, { status: 400 });
-    room.phase = 'playing';
-    room.used = [];
-    drawCard(room, Array.isArray(body.usedCardIds) ? body.usedCardIds.filter((id: unknown): id is string => typeof id === 'string') : []);
-  } else if (action === 'reveal') {
-    if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
-      return NextResponse.json({ error: 'Somente o leitor da rodada pode revelar a carta' }, { status: 403 });
-    }
-    room.cardRevealed = true;
-  } else if (action === 'choose-clue') {
-    if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
-      return NextResponse.json({ error: 'Somente o leitor pode marcar dicas' }, { status: 403 });
-    }
-    if (!room.cardRevealed) {
-      return NextResponse.json({ error: 'Revele a carta antes de marcar uma dica' }, { status: 400 });
-    }
-    const tipNumber = Number(body.tipNumber);
-    if (!Number.isInteger(tipNumber) || tipNumber < 1 || tipNumber > 20) {
-      return NextResponse.json({ error: 'Número de dica inválido' }, { status: 400 });
-    }
-    room.selectedClues = room.selectedClues.includes(tipNumber)
-      ? room.selectedClues.filter((selected) => selected !== tipNumber)
-      : [...room.selectedClues, tipNumber];
-    if (!room.revealedClues.includes(tipNumber)) room.revealedClues.push(tipNumber);
-  } else if (action === 'replace-card') {
-    if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
-      return NextResponse.json({ error: 'Somente o leitor pode trocar a carta' }, { status: 403 });
-    }
-    if (!room.cardRevealed) {
-      return NextResponse.json({ error: 'Revele a carta antes de trocá-la' }, { status: 400 });
-    }
-    if (room.card && !room.used.includes(room.card.id)) room.used.push(room.card.id);
-    const excludedIds = Array.isArray(body.usedCardIds)
-      ? body.usedCardIds.filter((id: unknown): id is string => typeof id === 'string')
-      : [];
-    drawCard(room, excludedIds);
-  } else if (action === 'resolve') {
-    if (room.phase !== 'playing' || !isReader(room, playerId, String(body.token || ''))) {
-      return NextResponse.json({ error: 'Somente o leitor da rodada pode encerrar a carta' }, { status: 403 });
-    }
-    if (!room.cardRevealed) {
-      return NextResponse.json({ error: 'Revele a carta antes de registrar o resultado' }, { status: 400 });
-    }
-    const winnerId = body.winnerId ? String(body.winnerId) : null;
-    if (winnerId && (winnerId === room.players[room.turnIndex]?.id || !room.players.some((player) => player.id === winnerId))) {
-      return NextResponse.json({ error: 'O leitor não pode ser escolhido como quem acertou' }, { status: 400 });
-    }
-    const targetId = body.effectTargetId ? String(body.effectTargetId) : undefined;
-    const effectTriggered = Boolean(room.card && room.selectedClues.includes(room.card.effect.tipNumber));
-    if (effectTriggered && !room.players.some((player) => player.id === targetId)) {
-      return NextResponse.json({ error: 'Escolha um jogador para aplicar o efeito da carta' }, { status: 400 });
-    }
-    const excludedIds = Array.isArray(body.usedCardIds)
-      ? body.usedCardIds.filter((id: unknown): id is string => typeof id === 'string')
-      : [];
-    finishRound(room, winnerId, targetId, excludedIds);
-  }
-
-  return NextResponse.json({ room: sanitize(room, viewerIdForToken(room, String(body.token || ''))) });
 }
 
 export async function GET(request: NextRequest) {
-  const code = request.nextUrl.searchParams.get('code')?.toUpperCase();
-  const token = request.nextUrl.searchParams.get('token') || '';
-  const room = code ? rooms.get(code) : undefined;
-  return room
-    ? NextResponse.json({ room: sanitize(room, viewerIdForToken(room, token)) })
-    : NextResponse.json({ error: 'Sala não encontrada' }, { status: 404 });
+  try {
+    const code = request.nextUrl.searchParams.get('code')?.toUpperCase();
+    const token = request.nextUrl.searchParams.get('token') || '';
+    const room = code ? await getRoom<Room>(code) : undefined;
+    return room
+      ? NextResponse.json({ room: sanitize(room, viewerIdForToken(room, token)) })
+      : NextResponse.json({ error: 'Sala não encontrada' }, { status: 404 });
+  } catch (error) {
+    console.error('Room API GET failed:', error);
+    const status = error instanceof Error && error.message.includes('not configured') ? 503 : 502;
+    return NextResponse.json({
+      error: status === 503
+        ? 'Armazenamento de salas não configurado. Configure o Redis da Vercel e tente novamente.'
+        : 'Não foi possível acessar o armazenamento da sala.',
+    }, { status });
+  }
 }
